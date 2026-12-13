@@ -1,0 +1,536 @@
+--[[
+    STREAMER MODE | TODOS LOS JUGADORES  (v5, sin recuadros)
+    Reemplaza el nombre y el display name de CUALQUIER jugador del servidor
+    por "••••" en lista de jugadores, chat, tablas, menus, carteles, etc.
+    NUNCA pone recuadros negros/grises.
+
+      - Texto: solo el nombre se cambia por "••••"; el resto queda igual,
+        colores incluidos.
+        "Earned 9817 Bounty from killing Pepito!"
+            -> "Earned 9817 Bounty from killing ••••!"
+        "Pepito"  ->  "••••"        "[Pepito]:"  ->  "[••••]:"
+      - Fotos de avatar: se vuelven transparentes (HIDE_AVATARS).
+      - Nombre sobre la cabeza (el de Roblox): se muestra "••••".
+      - Respaldo: si un juego pisa el texto una y otra vez y no hay forma de
+        reemplazarlo, ese texto se hace transparente. Nunca un recuadro.
+
+    Sin parpadeos: eventos por cambio de propiedad + barrido en cada frame al
+    final del render step + barrido en Heartbeat. Si lo ejecutas de nuevo,
+    se reinicia solo y devuelve los textos originales.
+]]
+
+local Players    = game:GetService("Players")
+local CoreGui    = game:GetService("CoreGui")
+local RunService = game:GetService("RunService")
+local StarterGui = game:GetService("StarterGui")
+local lp = Players.LocalPlayer
+
+local HIDE_ALL_PLAYERS = true   -- true: todos los jugadores | false: solo vos
+local MASK_BUTTONS     = true   -- true: tambien reemplaza el texto de botones (TextButton)
+                                -- false: el texto de los botones se hace transparente
+local HIDE_AVATARS     = true   -- true: las fotos de avatar se vuelven transparentes
+local HIDE_PLAYERLIST  = false  -- true: apaga la lista de jugadores de Roblox
+local HIDE_OVERHEAD    = true   -- el nombre que Roblox pone sobre la cabeza se muestra como "••••"
+local HIDE_CHAR_TAGS   = true   -- tambien revisa carteles de nombre que el juego pone en los personajes
+local SHOW_STATUS      = false  -- muestra 20 segundos un contador en pantalla
+local DEBUG            = false  -- true: imprime en consola que se enmascara y que se oculta, y por que
+local MASK             = "••••" -- con que se reemplaza cada nombre
+
+local env = (getgenv and getgenv()) or _G
+if env.SM_CLEANUP then pcall(env.SM_CLEANUP) end
+
+local STEP  = "SM_Sweep"
+local alive = true
+
+local function dbg(...)
+    if DEBUG then warn("[SM]", ...) end
+end
+
+----------------------------------------------------------------------
+-- Nombres e IDs a ocultar (solo se agregan, nunca se quitan)
+----------------------------------------------------------------------
+local names, nameSeen, userIds = {}, {}, {}
+
+-- strict = true: el nombre tiene que aparecer como palabra completa.
+-- Asi un jugador llamado "Level" no cambia todo texto que diga "Levels".
+local function addName(s, strict)
+    if s and #s >= 3 then
+        s = string.lower(s)
+        if not nameSeen[s] then
+            nameSeen[s] = true
+            names[#names + 1] = { s, strict }
+        end
+    end
+end
+
+local function addPlayer(p)
+    local own = (p == lp)
+    addName(p.Name, not own)
+    addName(p.DisplayName, not own)
+    userIds[tostring(p.UserId)] = true
+end
+
+addPlayer(lp)
+if HIDE_ALL_PLAYERS then
+    for _, p in ipairs(Players:GetPlayers()) do addPlayer(p) end
+end
+
+local function isAlnum(ch)
+    return ch ~= "" and string.find(ch, "^%w$") ~= nil
+end
+
+local function hasName(low)
+    local len = #low
+    for i = 1, #names do
+        local n, strict = names[i][1], names[i][2]
+        if #n <= len then
+            local init = 1
+            while true do
+                local s, e = string.find(low, n, init, true)
+                if not s then break end
+                if not strict then return true end
+                local before = s > 1 and string.sub(low, s - 1, s - 1) or ""
+                local after = string.sub(low, e + 1, e + 1)
+                if not isAlnum(before) and not isAlnum(after) then return true end
+                init = s + 1
+            end
+        end
+    end
+    return false
+end
+
+local function imageHasUser(img)
+    for id in string.gmatch(img, "[=/](%d+)") do
+        if userIds[id] then return true end
+    end
+    return false
+end
+
+-- Todas las posiciones {inicio, fin} donde aparece un nombre
+local function findSpans(low)
+    local spans, len = {}, #low
+    for i = 1, #names do
+        local n, strict = names[i][1], names[i][2]
+        if #n <= len then
+            local init = 1
+            while true do
+                local s, e = string.find(low, n, init, true)
+                if not s then break end
+                local ok = true
+                if strict then
+                    local before = s > 1 and string.sub(low, s - 1, s - 1) or ""
+                    local after = string.sub(low, e + 1, e + 1)
+                    ok = not isAlnum(before) and not isAlnum(after)
+                end
+                if ok then spans[#spans + 1] = { s, e } end
+                init = s + 1
+            end
+        end
+    end
+    return spans
+end
+
+-- Cambia cada nombre de un texto plano por MASK (une los que se pisan)
+local function maskPlain(s)
+    local spans = findSpans(string.lower(s))
+    if #spans == 0 then return s, false end
+    table.sort(spans, function(a, b) return a[1] < b[1] end)
+    local out, pos, lastEnd = {}, 1, 0
+    for _, sp in ipairs(spans) do
+        local a, b = sp[1], sp[2]
+        if a > lastEnd then
+            if a > pos then out[#out + 1] = string.sub(s, pos, a - 1) end
+            out[#out + 1] = MASK
+            pos = b + 1
+            lastEnd = b
+        elseif b > lastEnd then
+            pos = b + 1
+            lastEnd = b
+        end
+    end
+    if pos <= #s then out[#out + 1] = string.sub(s, pos) end
+    return table.concat(out), true
+end
+
+-- Igual, pero para RichText: nunca toca lo que esta dentro de <etiquetas>
+local function maskRich(s)
+    local out, pos, changed = {}, 1, false
+    while pos <= #s do
+        local ts, te = string.find(s, "<[^>]*>", pos)
+        local segEnd = ts and (ts - 1) or #s
+        if segEnd >= pos then
+            local m, c = maskPlain(string.sub(s, pos, segEnd))
+            out[#out + 1] = m
+            if c then changed = true end
+        end
+        if ts then
+            out[#out + 1] = string.sub(s, ts, te)
+            pos = te + 1
+        else
+            pos = #s + 1
+        end
+    end
+    return table.concat(out), changed
+end
+
+local function maskText(t, rich)
+    if rich then return maskRich(t) end
+    return maskPlain(t)
+end
+
+-- Texto visible: si es RichText, sin las etiquetas
+local function plainOf(t, rich)
+    if rich then return (string.gsub(t, "<[^>]*>", "")) end
+    return t
+end
+
+----------------------------------------------------------------------
+-- Enmascarado de texto (con reintentos si el juego lo pisa)
+----------------------------------------------------------------------
+local last       = setmetatable({}, {__mode = "k"})  -- ultimo texto / imagen evaluado
+local origText   = setmetatable({}, {__mode = "k"})  -- texto original de los enmascarados
+local maskedText = setmetatable({}, {__mode = "k"})
+local assigningObj = nil   -- etiqueta que estamos escribiendo ahora mismo
+local queued = {}          -- eventos de OTRAS etiquetas que llegaron durante la escritura
+
+-- "ok"   -> la etiqueta ya no muestra ningun nombre
+-- "fail" -> no se pudo reemplazar: hay que ocultarla con el respaldo
+local function tryMask(o, t, rich)
+    local cur = t
+    for _ = 1, 3 do
+        local mt, changed = maskText(cur, rich)
+        if not changed then return "fail" end
+        last[o] = mt                       -- antes de escribir, asi el evento no repite el trabajo
+        assigningObj = o
+        local ok = pcall(function() o.Text = mt end)
+        assigningObj = nil
+        if not ok then return "fail" end
+        if not origText[o] then origText[o] = t end
+        cur = o.Text
+        if not hasName(string.lower(plainOf(cur, rich))) then
+            if cur == mt then maskedText[o] = mt end
+            return "ok"
+        end
+        -- el juego cambio el texto en el medio: se reintenta con el suyo
+    end
+    return "fail"
+end
+
+----------------------------------------------------------------------
+-- Respaldo (transparencia, nunca recuadros)
+----------------------------------------------------------------------
+local watch      = setmetatable({}, {__mode = "k"})  -- objeto -> "text" | "image"
+local hiddenSet  = setmetatable({}, {__mode = "k"})  -- objetos que hay que mantener transparentes
+local hiddenText = setmetatable({}, {__mode = "k"})  -- o -> {TextTransparency, StrokeTransparency}
+local hiddenImg  = setmetatable({}, {__mode = "k"})  -- o -> ImageTransparency original
+
+local function hideText(o)
+    if not hiddenText[o] then
+        hiddenText[o] = { o.TextTransparency, o.TextStrokeTransparency }
+    end
+    if o.TextTransparency < 1 then o.TextTransparency = 1 end
+    if o.TextStrokeTransparency < 1 then o.TextStrokeTransparency = 1 end
+end
+
+local function unhideText(o)
+    local h = hiddenText[o]
+    if h then
+        hiddenText[o] = nil
+        o.TextTransparency = h[1]
+        o.TextStrokeTransparency = h[2]
+    end
+end
+
+local updateText
+
+local function flushQueue()
+    if next(queued) == nil then return end
+    local q = queued
+    queued = {}
+    for o in pairs(q) do pcall(updateText, o) end
+end
+
+function updateText(o)
+    -- eventos provocados por nuestra propia escritura: se ignoran
+    if assigningObj then
+        if assigningObj ~= o then queued[o] = true end
+        return
+    end
+    local t = o.Text
+    if last[o] ~= t then
+        last[o] = t
+        hiddenSet[o] = nil
+        if #t >= 3 then
+            local rich = o.RichText
+            if hasName(string.lower(plainOf(t, rich))) then
+                local res = "fail"
+                if MASK_BUTTONS or o:IsA("TextLabel") then
+                    res = tryMask(o, t, rich)
+                end
+                if res == "ok" then
+                    dbg("REEMPLAZADO |", o.ClassName, o:GetFullName(), "|", t)
+                else
+                    last[o] = o.Text
+                    hiddenSet[o] = "text"
+                    dbg("OCULTO (transparente) |", o.ClassName, o:GetFullName(), "|", t)
+                end
+                flushQueue()
+            end
+        end
+    end
+    if hiddenSet[o] then
+        hideText(o)
+    elseif hiddenText[o] then
+        unhideText(o)
+    end
+end
+
+local function updateImage(o)
+    local img = o.Image
+    if last[o] ~= img then
+        last[o] = img
+        hiddenSet[o] = (HIDE_AVATARS and img ~= "" and imageHasUser(img)) and "image" or nil
+    end
+    if hiddenSet[o] then
+        if hiddenImg[o] == nil then hiddenImg[o] = o.ImageTransparency end
+        if o.ImageTransparency < 1 then o.ImageTransparency = 1 end
+    elseif hiddenImg[o] ~= nil then
+        local v = hiddenImg[o]
+        hiddenImg[o] = nil
+        o.ImageTransparency = v
+    end
+end
+
+local function update(o, k)
+    if k == "text" then updateText(o) else updateImage(o) end
+end
+
+local function sweepAll()
+    for o, k in pairs(watch) do update(o, k) end
+end
+
+local function sweepHits()
+    for o, k in pairs(hiddenSet) do update(o, k) end
+end
+
+local function resetCache()
+    for k in pairs(last) do last[k] = nil end
+end
+
+local function kind(o)
+    if o:IsA("TextLabel") or o:IsA("TextButton") then return "text" end
+    if o:IsA("ImageLabel") or o:IsA("ImageButton") then return "image" end
+    return nil
+end
+
+local function register(o)
+    if watch[o] then return end
+    local k = kind(o)
+    if not k then return end
+    watch[o] = k
+    -- reaccion instantanea en cuanto cambia el texto / la imagen
+    pcall(function()
+        o:GetPropertyChangedSignal(k == "text" and "Text" or "Image"):Connect(function()
+            if alive then pcall(update, o, k) end
+        end)
+    end)
+    pcall(update, o, k)
+end
+
+----------------------------------------------------------------------
+-- Donde buscar: CoreGui, PlayerGui y gethui
+----------------------------------------------------------------------
+local roots = {CoreGui}
+pcall(function() roots[#roots + 1] = lp:WaitForChild("PlayerGui", 5) end)
+if gethui then
+    local ok, h = pcall(gethui)
+    if ok and h then roots[#roots + 1] = h end
+end
+
+local conns = {}
+for _, r in ipairs(roots) do
+    pcall(function()
+        conns[#conns + 1] = r.DescendantAdded:Connect(function(d)
+            if alive then pcall(register, d) end
+        end)
+    end)
+end
+
+local function scan()
+    for _, r in ipairs(roots) do
+        pcall(function()
+            for _, d in ipairs(r:GetDescendants()) do register(d) end
+        end)
+    end
+end
+
+----------------------------------------------------------------------
+-- Personajes: nombre sobre la cabeza y carteles creados por el juego
+----------------------------------------------------------------------
+local origDisp  = setmetatable({}, {__mode = "k"})  -- Humanoid -> DisplayName original
+local humHooked = setmetatable({}, {__mode = "k"})
+local charSeen  = setmetatable({}, {__mode = "k"})
+
+-- El nombre que Roblox dibuja sobre la cabeza sale de Humanoid.DisplayName
+local function maskOverhead(hum)
+    if not hum or not hum:IsA("Humanoid") then return end
+    if hum.DisplayName ~= MASK then
+        if origDisp[hum] == nil then origDisp[hum] = hum.DisplayName end
+        hum.DisplayName = MASK
+    end
+    if not humHooked[hum] then
+        humHooked[hum] = true
+        -- si el juego lo vuelve a cambiar, se reemplaza en el acto
+        hum:GetPropertyChangedSignal("DisplayName"):Connect(function()
+            if alive and hum.DisplayName ~= MASK then
+                origDisp[hum] = hum.DisplayName
+                hum.DisplayName = MASK
+            end
+        end)
+    end
+end
+
+local function onCharacter(ch)
+    if not alive or charSeen[ch] then return end
+    charSeen[ch] = true
+    if HIDE_CHAR_TAGS then
+        for _, d in ipairs(ch:GetDescendants()) do pcall(register, d) end
+        ch.DescendantAdded:Connect(function(d)
+            if alive then pcall(register, d) end
+        end)
+    end
+    if HIDE_OVERHEAD then
+        pcall(maskOverhead, ch:FindFirstChildOfClass("Humanoid"))
+        ch.ChildAdded:Connect(function(c)
+            if alive and c:IsA("Humanoid") then pcall(maskOverhead, c) end
+        end)
+    end
+end
+
+local function hookPlayer(p)
+    if p ~= lp and not HIDE_ALL_PLAYERS then return end
+    conns[#conns + 1] = p.CharacterAdded:Connect(onCharacter)
+    if p.Character then onCharacter(p.Character) end
+end
+
+local function overheadPass()
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p == lp or HIDE_ALL_PLAYERS then
+            local ch = p.Character
+            local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+            if hum then maskOverhead(hum) end
+        end
+    end
+end
+
+for _, p in ipairs(Players:GetPlayers()) do hookPlayer(p) end
+
+if HIDE_ALL_PLAYERS then
+    conns[#conns + 1] = Players.PlayerAdded:Connect(function(p)
+        -- nombres cargados y barrido total en el mismo instante en que entra
+        addPlayer(p)
+        resetCache()
+        pcall(sweepAll)
+        hookPlayer(p)
+        task.delay(1, function()
+            if not alive then return end
+            addPlayer(p)
+            resetCache()
+            pcall(sweepAll)
+        end)
+    end)
+end
+
+if HIDE_PLAYERLIST then
+    pcall(function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.PlayerList, false) end)
+end
+
+scan()
+
+----------------------------------------------------------------------
+-- Barridos
+----------------------------------------------------------------------
+-- 1) Cada frame, al FINAL del render step: corre justo antes de dibujar.
+RunService:BindToRenderStep(STEP, Enum.RenderPriority.Last.Value, function()
+    if alive then pcall(sweepAll) end
+end)
+
+-- 2) Heartbeat: re-verifica lo ya oculto; escaneo de respaldo cada 4 s.
+local scanAcc, ovAcc = 0, 0
+conns[#conns + 1] = RunService.Heartbeat:Connect(function(dt)
+    if not alive then return end
+    pcall(sweepHits)
+    scanAcc = scanAcc + dt
+    ovAcc = ovAcc + dt
+    if scanAcc >= 4 then
+        scanAcc = 0
+        scan()
+    end
+    if ovAcc >= 1 then
+        ovAcc = 0
+        if HIDE_OVERHEAD then pcall(overheadPass) end
+    end
+end)
+
+local sg
+if SHOW_STATUS then
+    sg = Instance.new("ScreenGui")
+    sg.Name = "SM_Status"
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.DisplayOrder = 2147483647
+    sg.Parent = (gethui and gethui()) or CoreGui
+    local st = Instance.new("TextLabel")
+    st.Size = UDim2.fromOffset(360, 26)
+    st.Position = UDim2.new(0.5, -180, 0, 4)
+    st.BackgroundColor3 = Color3.new(0, 0, 0)
+    st.BackgroundTransparency = 0.4
+    st.TextColor3 = Color3.new(1, 1, 1)
+    st.Font = Enum.Font.GothamBold
+    st.TextSize = 14
+    st.Parent = sg
+    task.spawn(function()
+        local t0 = os.clock()
+        while sg.Parent and os.clock() - t0 < 20 do
+            local nh, nm = 0, 0
+            for o in pairs(hiddenSet) do if o.Parent then nh = nh + 1 end end
+            for o, m in pairs(maskedText) do
+                if o.Parent and o.Text == m then nm = nm + 1 end
+            end
+            st.Text = "StreamerMode v5 | reemplazados: " .. nm .. " | ocultos: " .. nh
+            task.wait(1)
+        end
+        if sg.Parent then sg.Enabled = false end
+    end)
+end
+
+env.SM_CLEANUP = function()
+    alive = false
+    pcall(function() RunService:UnbindFromRenderStep(STEP) end)
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    -- devuelve los textos y transparencias originales
+    for o, orig in pairs(origText) do
+        pcall(function()
+            if o.Text == maskedText[o] then o.Text = orig end
+        end)
+    end
+    for o, h in pairs(hiddenText) do
+        pcall(function()
+            o.TextTransparency = h[1]
+            o.TextStrokeTransparency = h[2]
+        end)
+    end
+    for o, v in pairs(hiddenImg) do
+        pcall(function() o.ImageTransparency = v end)
+    end
+    for hum, d in pairs(origDisp) do
+        pcall(function() hum.DisplayName = d end)
+    end
+    if HIDE_PLAYERLIST then
+        pcall(function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.PlayerList, true) end)
+    end
+    if sg then pcall(function() sg:Destroy() end) end
+end
+
+print("[StreamerMode v5] activo (" .. (HIDE_ALL_PLAYERS and "todos los jugadores" or "solo vos")
+    .. ", nombres -> " .. MASK .. (DEBUG and ", DEBUG" or "") .. ")")
